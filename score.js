@@ -60,9 +60,10 @@ function drawScore(notes, o) {
     L.forEach((bi) => { const last = bi === B.length - 1; bl += last ? `<path class="ln" d="M${r(B[bi].xe - S * .75)} 0V${4 * S}"/><path d="M${r(B[bi].xe - S * .5)} 0h${r(S * .5)}v${4 * S}h${r(-S * .5)}Z"/>` : `<path class="ln" d="M${r(B[bi].xe)} 0V${4 * S}"/>`; });
     let yb = low + fs * 1.15; if (o.names) { for (const y of place) if (!y.rest && y.first) bl += `<text class="nm n${y.i}" x="${r(y.x + HW / 2)}" y="${r(yb)}" font-size="${r(fs)}" text-anchor="middle">${label(notes[y.i].p, key.f, o.names)}</text>`; yb += fs * 1.3; }
     if (ly) { for (const y of place) if (y.ly) bl += `<text class="ly" x="${r(y.x + HW / 2)}" y="${r(yb)}" font-size="${r(fs * 1.08)}" text-anchor="middle">${y.ly.replace(/[<&]/g, c => c === '<' ? '&lt;' : '&amp;')}</text>`; yb += fs * 1.3; }
+    let ch = ''; if (o.ch) { const L2 = o.cl, cb = Math.min(top, -S * 1.5) - S * .7, cf = Math.max(S * 1.7, o.print ? 0 : 13); for (const bi of L) for (let k = 0; k * L2 < bar; k++) { const ix = bi * (bar / L2) + k, c = o.ch[ix], at = bi * bar + k * L2, y0 = B[bi].find(y => y.s >= at && !(y.rest && y.l === bar)), X = k === 0 ? (B[bi][0].rest && B[bi][0].l === bar ? B[bi].x + S : B[bi][0].x) : y0 && y0.s === at ? y0.x : B[bi].x + (B[bi].xe - B[bi].x) * .52; ch += `<text class="chd" x="${r(X)}" y="${r(cb)}" font-size="${r(cf)}" font-weight="700">${c ? chName(c, key.f) : o.edit ? '–' : ''}</text>`; if (o.edit) ch += `<rect class="hit chh" data-ch="${ix}" x="${r(X - 6)}" y="${r(cb - cf * 1.25)}" width="${r(Math.max(44, cf * 2.6))}" height="${r(cf * 1.7)}"/>`; } top = cb - cf * .9; }
     top = Math.min(top - S * .8, -S * 1.9); const h = Math.max(yb - fs * .7, S * (g8 ? 7.2 : 6)) - top; let bg = '';
     if (o.edit) for (const y of place) if (!y.rest) { bg += `<rect class="bg b${y.i}" x="${r(y.x0 - 1)}" y="${r(top)}" width="${r(Math.max(y.w, HW + 4))}" height="${r(h)}" rx="5"/>`; hit += `<rect class="hit" data-n="${y.i}" x="${r(y.x0 - 1)}" y="${r(top)}" width="${r(y.w)}" height="${r(h)}"/>`; }
-    out.push({ svg: bg + bl + e + hit, top, h, bars: L });
+    out.push({ svg: bg + bl + e + hit + ch, top, h, bars: L });
   });
   return { sys: out, w: W, lh: S * (o.print ? 3.2 : 1.6), S };
 }
