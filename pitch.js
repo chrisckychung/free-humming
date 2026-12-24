@@ -1,0 +1,102 @@
+/* 허밍 → 음표. 화면과 따로 도는 계산 (Web Worker / Node 겸용) */
+(function (G) {
+  const SR = 16000, HOP = 160, WIN = 480, FS = HOP / SR; /* 10ms 간격 */
+  /* 16kHz로 줄이기 (창함수 sinc) */
+  function resample(x, from) {
+    if (from === SR) return Float32Array.from(x);
+    const r = from / SR, n = Math.floor(x.length / r), out = new Float32Array(n), fc = Math.min(1, 1 / r) * .92, half = Math.ceil(12 * Math.max(1, r)), Q = 32, tab = [];
+    for (let q = 0; q < Q; q++) { const w = new Float32Array(half * 2); let s = 0; for (let k = 0; k < half * 2; k++) { const t = k - half + 1 - q / Q, a = Math.PI * t * fc, v = (Math.abs(a) < 1e-9 ? 1 : Math.sin(a) / a) * (Math.abs(t) < half ? .5 + .5 * Math.cos(Math.PI * t / half) : 0); w[k] = v; s += v; } for (let k = 0; k < w.length; k++) w[k] /= s; tab.push(w); }
+    for (let i = 0; i < n; i++) { let p = i * r, a = Math.floor(p), q = Math.round((p - a) * Q); if (q === Q) { q = 0; a++; } const w = tab[q]; let s = 0; for (let k = 0, j = a - half + 1; k < w.length; k++, j++) if (j >= 0 && j < x.length) s += x[j] * w[k]; out[i] = s; }
+    return out;
+  }
+  const f2m = f => 69 + 12 * Math.log2(f / 440);
+  /* 프레임마다 후보 음 높이를 뽑고(YIN), 앞뒤가 자연스럽게 이어지는 길을 고른다 */
+  function track(x, onp) {
+    const lo = 65, hi = 1050, L1 = Math.floor(SR / hi), L2 = Math.ceil(SR / lo), nf = Math.max(0, Math.floor((x.length - WIN - L2) / HOP)), rms = new Float32Array(nf), C = new Array(nf), d = new Float32Array(L2 + 2);
+    /* 저음 웅웅거림 제거 */
+    const y = new Float32Array(x.length); { let a = 0, b = 0, px = 0, py = 0, qx = 0; const k = .972; for (let i = 0; i < x.length; i++) { a = k * (a + x[i] - px); px = x[i]; b = k * (b + a - qx); qx = a; y[i] = b; } }
+    for (let i = 0; i < nf; i++) { const o = i * HOP + (L2 >> 1); let s = 0; for (let j = 0; j < WIN; j++) s += y[o + j] * y[o + j]; rms[i] = Math.sqrt(s / WIN); }
+    const so = Float32Array.from(rms).sort(), floor = Math.max(so[Math.floor(nf * .08)] || 0, 1e-5), top = so[Math.floor(nf * .95)] || 1e-5, gate = Math.max(top * .045, Math.min(floor * 2.2, top * .25), 4e-4);
+    for (let i = 0; i < nf; i++) {
+      if (onp && i % 400 === 0) onp(i / nf);
+      if (rms[i] < gate) { C[i] = []; continue; }
+      const o = i * HOP; let cum = 0; d[0] = 1;
+      for (let l = 1; l <= L2 + 1; l++) { let s = 0; const st = o + ((L2 - l) >> 1); for (let j = 0; j < WIN; j++) { const e = y[st + j] - y[st + j + l]; s += e * e; } cum += s; d[l] = cum ? s * l / cum : 1; }
+      const c = []; for (let l = L1; l <= L2; l++) if (d[l] < d[l - 1] && d[l] <= d[l + 1] && d[l] < .55) { const a = d[l - 1], b = d[l], e = d[l + 1], q = a - 2 * b + e, sh = q ? .5 * (a - e) / q : 0; c.push([f2m(SR / (l + sh)), b - .25 * (a - e) * sh]); }
+      /* 주기의 배수도 후보로 잡히므로 짧은 주기를 조금 선호 */
+      c.sort((p, q) => p[1] + (72 - p[0]) * .0045 - q[1] - (72 - q[0]) * .0045); C[i] = c.slice(0, 5).map(p => [p[0], Math.max(0, p[1])]);
+    }
+    const UV = .42, sw = .55; let prev = [[NaN, 0, -1]]; const back = [];
+    for (let i = 0; i < nf; i++) {
+      const cur = [[NaN, UV * (rms[i] < gate ? .2 : 1), -1], ...C[i].map(p => [p[0], p[1] + (72 - p[0]) * .0045 + .16, -1])];
+      for (const s of cur) { let best = 1e9, bi = 0; for (let k = 0; k < prev.length; k++) { const p = prev[k], pv = p[0] === p[0], sv = s[0] === s[0]; let t = pv !== sv ? sw * .6 : pv ? Math.min(Math.abs(p[0] - s[0]) * .22, 1.3) : 0; if (p[1] + t < best) { best = p[1] + t; bi = k; } } s[1] += best; s[2] = bi; }
+      back.push(cur); prev = cur;
+    }
+    const f = new Float32Array(nf).fill(NaN), q = new Float32Array(nf); if (nf) { let k = 0; prev.forEach((s, i) => { if (s[1] < prev[k][1]) k = i; }); for (let i = nf - 1; i >= 0; i--) { const s = back[i][k]; f[i] = s[0]; if (s[0] === s[0]) { const c = C[i].find(p => p[0] === s[0]); q[i] = c ? 1 - c[1] : 0; } k = s[2]; } }
+    return { f, rms, q, gate, top };
+  }
+  const med = a => { const b = [...a].sort((p, q) => p - q); return b.length ? b[b.length >> 1] : NaN; };
+  /* 음표 나누기 */
+  function segment(T, opt = {}) {
+    const { f, rms, q, gate } = T, n = f.length, g = Float32Array.from(f), db = new Float32Array(n), at = i => i * FS + (WIN / 2 + 123) / SR;
+    for (let i = 0; i < n; i++) { const w = []; for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) if (f[j] === f[j]) w.push(f[j]); if (f[i] === f[i]) g[i] = med(w); const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1); db[i] = 20 * Math.log10((rms[a] + rms[i] + rms[b]) / 3 + 1e-7); }
+    /* 소리가 이어진 구간 */
+    let R = []; for (let i = 0; i < n;) { if (g[i] !== g[i]) { i++; continue; } let j = i; while (j < n && g[j] === g[j]) j++; R.push([i, j]); i = j; } R = R.filter(r => r[1] - r[0] >= 5);
+    if (!R.length) return { notes: [], tune: 0 };
+    /* 전체적으로 높거나 낮게 부른 만큼 맞추기: 멈춰 있는 부분만 사용 */
+    let sx = 0, sy = 0; for (const [a, b] of R) for (let i = a + 4; i < b - 4; i++) { const v = Math.abs(g[i + 4] - g[i - 4]); if (v < .35) { const t = 2 * Math.PI * g[i], w = q[i]; sx += Math.cos(t) * w; sy += Math.sin(t) * w; } }
+    const tune = sx || sy ? Math.atan2(sy, sx) / 2 / Math.PI : 0, P = opt.sw || 9, out = [];
+    for (const [a, b] of R) {
+      let lo = 1e9, hi = -1e9; for (let i = a; i < b; i++) { lo = Math.min(lo, g[i]); hi = Math.max(hi, g[i]); } lo = Math.floor(lo - tune); hi = Math.ceil(hi - tune); const K = hi - lo + 1, bk = []; let pr = new Float64Array(K);
+      for (let i = a; i < b; i++) { let mi = 0; for (let k = 1; k < K; k++) if (pr[k] < pr[mi]) mi = k; const cu = new Float64Array(K), fr = new Int16Array(K), v = Math.abs((g[Math.min(b - 1, i + 3)] - g[Math.max(a, i - 3)])), wt = v > .8 ? .35 : 1; for (let k = 0; k < K; k++) { const e = Math.abs(g[i] - tune - lo - k), c = Math.min(e * e, 2.5) * wt; if (pr[mi] + P < pr[k]) { cu[k] = pr[mi] + P + c; fr[k] = mi; } else { cu[k] = pr[k] + c; fr[k] = k; } } bk.push(fr); pr = cu; }
+      let k = 0; for (let j = 1; j < K; j++) if (pr[j] < pr[k]) k = j; const lab = new Int16Array(b - a); for (let i = b - a - 1; i >= 0; i--) { lab[i] = k + lo; k = bk[i][k]; }
+      const S = []; for (let i = 0; i < lab.length;) { let j = i; while (j < lab.length && lab[j] === lab[i]) j++; S.push([a + i, a + j, lab[i]]); i = j; }
+      /* 같은 음을 다시 친 곳: 소리가 잠깐 꺼졌다 커지는 곳에서 나누기 */
+      for (const [s, e, p] of S) { let st = s; const cut = []; for (let i = s + 5; i < e - 5; i++) { if (db[i] > db[i - 1] || db[i] > db[i + 1]) continue; let l = -999, r = -999; for (let j = Math.max(st, i - 22); j < i; j++) l = Math.max(l, db[j]); for (let j = i + 1; j <= Math.min(e - 1, i + 14); j++) r = Math.max(r, db[j]); const dep = Math.min(l, r) - db[i]; if (dep > (opt.dip || 5) && r - db[i] > (opt.rise || 6)) { let m = i; while (m < e - 5 && db[m + 1] - db[i] < 2) m++; if (m - st >= 7) { cut.push(m); st = m; i = m + 5; } } } let c0 = s; for (const c of [...cut, e]) { out.push({ a: c0, b: c, p }); c0 = c; } }
+    }
+    /* 너무 짧은 조각 정리 */
+    const mn = opt.min || 8; let N = []; for (let i = 0; i < out.length; i++) { const o = out[i], len = o.b - o.a; if (len < mn) { const nx = out[i + 1], pv = N[N.length - 1], jn = nx && nx.a - o.b < 2, jp = pv && o.a - pv.b < 2; if (jn && (!jp || nx.b - nx.a >= mn)) { nx.a = o.a; nx.slide = 1; continue; } if (jp) { pv.b = o.b; continue; } if (len < 6) continue; } N.push(o); }
+    N = N.filter(o => { let m = 0; for (let i = o.a; i < o.b; i++) m = Math.max(m, rms[i]); return m > gate * 1.25; });
+    const notes = N.map(o => { const w = Math.max(1, Math.floor((o.b - o.a) * .2)), v = [], Q = []; for (let i = o.a + w; i < o.b - (w >> 1); i++) { v.push(g[i] - tune); Q.push(q[i]); } const m = v.length ? med(v) : o.p, p = Math.abs(m - o.p) < 1.2 ? Math.round(m) : o.p, dev = Math.abs(m - p), qq = Q.reduce((s, x) => s + x, 0) / (Q.length || 1); let mx = 0; for (let i = o.a; i < o.b; i++) mx = Math.max(mx, rms[i]);
+      return { t: at(o.a), e: at(o.b), p, x: +m.toFixed(2), c: +Math.max(0, Math.min(1, (1 - Math.max(0, dev - .18) * 2) * Math.min(1, qq * 1.1) * Math.min(1, (o.b - o.a) / 10))).toFixed(2), v: mx }; });
+    /* 혼자 한두 옥타브 튀는 짧은 음 바로잡기 */
+    for (let i = 0; i < notes.length; i++) { const w = notes.slice(Math.max(0, i - 4), i + 5).filter((_, j, a) => a.length > 3).map(o => o.p); if (w.length < 4) continue; const m = med(w), o = notes[i]; for (const s of [12, -12]) if (Math.abs(o.p - m) > 10 && Math.abs(o.p + s - m) < 5 && o.e - o.t < .35) { o.p += s; o.c = Math.min(o.c, .4); } }
+    return { notes, tune };
+  }
+  /* 빠르기 찾기 */
+  const TP = [.3, .8, .6];
+  function tempo(N) {
+    if (N.length < 4) return 90; const on = N.map(o => o.t), L = [];
+    for (let b = 60; b <= 168; b++) { const g = 60 / b / 2; let sc = 0, w = 0; for (let i = 1; i < on.length; i++) for (let j = i - 1; j >= Math.max(0, i - 4); j--) { const d = on[i] - on[j]; if (d > 4) continue; const r = d / g, k = Math.max(1, Math.round(r)), e = Math.abs(r - k) * g / .06, ww = 1 / (i - j); sc += (Math.min(e * e, 4) + (k % 2 ? TP[0] : k % 4 ? TP[0] * .3 : 0)) * ww; w += ww; } const l = Math.log2(b / 92); L.push([sc / (w || 1) + TP[1] * l * l, b]); }
+    const C = L.filter((x, i) => (!i || x[0] <= L[i - 1][0]) && (i === L.length - 1 || x[0] < L[i + 1][0])).sort((x, y) => x[0] - y[0]).slice(0, 7); let best = [1e9, 90];
+    for (const [, c] of C) for (const b of [c - 1, c, c + 1]) { const l = Math.log2(b / 92), q = quantize(N, { bpm: b, free: 1, sg: .055 }), v = q.cost / N.length + TP[2] * l * l; if (v < best[0]) best = [v, b]; }
+    return best[1];
+  }
+  /* 박자 칸(16분음표)에 맞추기. o: {bpm, t0, free, grid} */
+  function quantize(N, o) {
+    if (!N.length) return { notes: [], off: 0, cost: 0 };
+    const g = 60 / o.bpm / 4, on = N.map(a => a.t - (o.t0 || 0)), grid = o.grid || 1, pen = k => k % 4 === 0 ? 0 : k % 2 === 0 ? .12 : .75, sg = o.sg || Math.max(.045, g * .33);
+    const run = off => { let D = null, tr = []; const base = on.map(t => (t - off) / g); let drift = 0;
+      for (let i = 0; i < on.length; i++) { const c = Math.round(base[i] - drift), L = []; for (let k = c - 3; k <= c + 3; k++) { if (k % grid) continue; const e = (base[i] - drift - k) * g / sg, own = Math.min(e * e, 12) + pen(((k % 4) + 4) % 4); let bs = i ? 1e9 : 0, bi = -1; if (i) for (let j = 0; j < D.length; j++) { const [pk, ps] = D[j]; if (pk >= k) continue; const iv = (on[i] - on[i - 1]) / g, dv = (iv - (k - pk)) * g / (sg * 1.6), s = ps + Math.min(dv * dv, 6) * .5; if (s < bs) { bs = s; bi = j; } } if (bs < 1e8) L.push([k, bs + own, bi]); }
+        if (!L.length) { const mx = Math.max(...D.map(d => d[0])); L.push([Math.ceil((mx + 1) / grid) * grid, Math.min(...D.map(d => d[1])) + 15, D.findIndex(d => d[0] === mx)]); }
+        tr.push(L); D = L; if (o.free) { let m = L[0]; for (const l of L) if (l[1] < m[1]) m = l; const er = base[i] - drift - m[0]; if (Math.abs(er) < 1.2) drift += er * .3; } }
+      let k = 0; D.forEach((d, i) => { if (d[1] < D[k][1]) k = i; }); const cost = D[k][1], pos = []; for (let i = on.length - 1; i >= 0; i--) { pos[i] = tr[i][k][0]; k = tr[i][k][2]; } return { cost, pos }; };
+    let best = null, bo = 0; if (o.free) { for (let s = 0; s < 8; s++) { const off = on[0] - s * g * .5 + 0, r = run(off); r.cost += (s ? .3 : 0); if (!best || r.cost < best.cost) { best = r; bo = off; } } const sh = Math.floor(best.pos[0] / 4) * 4; best.pos = best.pos.map(p => p - sh); bo += sh * g; }
+    else for (let ms = -60; ms <= 240; ms += 15) { const r = run(ms / 1000); r.cost += Math.abs(ms - 60) / 260; if (!best || r.cost < best.cost) { best = r; bo = ms / 1000; } }
+    let P = best.pos; const mn = Math.min(...P); if (mn < 0) { const bar = o.bar || 16, s = Math.ceil(-mn / bar) * bar; if (-mn <= 2 && !o.free) P = P.map((p, i) => i ? p : Math.max(0, p)); else P = P.map(p => p + s); for (let i = 1; i < P.length; i++) if (P[i] <= P[i - 1]) P[i] = P[i - 1] + 1; }
+    const notes = N.map((a, i) => { const nx = P[i + 1], end = P[i] + (a.e - a.t) / g; let d; if (nx !== undefined) { const gap = nx - end; d = gap < 2.2 || gap * g < .22 ? nx - P[i] : Math.max(1, Math.round(end - P[i])); if (d !== nx - P[i] && d > 1) d = Math.max(2, Math.round(d / 2) * 2); d = Math.min(d, nx - P[i]); } else d = Math.max(2, Math.round((end - P[i]) / 2) * 2); return { p: a.p, s: P[i], d, c: a.c }; });
+    return { notes, off: bo, cost: best.cost };
+  }
+  /* 조 찾기. 반환 {f: 올림표 수(-는 내림표), m: 단조면 1} */
+  function findKey(notes) {
+    const MA = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], MI = [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], h = new Array(12).fill(0); if (!notes.length) return { f: 0, m: 0 };
+    notes.forEach((n, i) => { h[n.p % 12] += Math.min(n.d, 8) * (i === notes.length - 1 ? 1.2 : 1) * (n.s % 16 === 0 ? 1.3 : 1); });
+    const cor = (a, b) => { const ma = a.reduce((s, x) => s + x) / 12, mb = b.reduce((s, x) => s + x) / 12; let u = 0, v = 0, w = 0; for (let i = 0; i < 12; i++) { u += (a[i] - ma) * (b[i] - mb); v += (a[i] - ma) ** 2; w += (b[i] - mb) ** 2; } return u / Math.sqrt(v * w || 1); }, last = notes[notes.length - 1].p % 12; let best = [-9];
+    for (let t = 0; t < 12; t++) for (const m of [0, 1]) { const pr = (m ? MI : MA), r = cor(h, h.map((_, i) => pr[(i - t + 12) % 12])) + (last === t ? .14 : 0) - (m ? .02 : 0); if (r > best[0]) best = [r, t, m]; }
+    const maj = (best[1] + (best[2] ? 3 : 0)) % 12; let f = maj * 7 % 12; if (f > 6) f -= 12; return { f, m: best[2] };
+  }
+  function analyze(x, sr, o = {}, onp) { const y = resample(x, sr), T = track(y, onp), S = segment(T, o), bpm = o.bpm || tempo(S.notes), free = !o.bpm, fast = S.notes.filter((n, i, L) => i && n.t - L[i - 1].t < 21 / bpm).length, Q = quantize(S.notes, { ...o, bpm, free, grid: free && fast <= S.notes.length * .1 ? 2 : 1 }); return { raw: S.notes, tune: S.tune, bpm, notes: Q.notes, off: Q.off, key: findKey(Q.notes), y, level: T.top }; }
+  const api = { TP, SR, resample, track, segment, tempo, quantize, findKey, analyze, f2m };
+  if (typeof module !== 'undefined') module.exports = api;
+  else { G.HUM = api; if (typeof WorkerGlobalScope !== 'undefined' && G instanceof WorkerGlobalScope) G.onmessage = e => { const { id, x, sr, o } = e.data; try { const r = analyze(x, sr, o, p => G.postMessage({ id, p })); G.postMessage({ id, r }, [r.y.buffer]); } catch (er) { G.postMessage({ id, err: String(er) }); } }; }
+})(typeof self !== 'undefined' ? self : globalThis);
